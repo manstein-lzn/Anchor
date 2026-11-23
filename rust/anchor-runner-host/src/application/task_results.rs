@@ -29,9 +29,15 @@ impl RunApplication {
         graph: &str,
         error: &ApplicationError,
     ) -> Result<(), ApplicationError> {
+        let Some(session) = origin.session.as_deref() else {
+            return Ok(());
+        };
         let identity = serde_json::to_vec(&(schedule, scheduled_at)).map_err(storage)?;
-        self.queue_task_input(
-            origin,
+        let sessions = crate::assistant::sessions(&self.data_root).map_err(storage)?;
+        Self::queue_task_input(
+            &sessions,
+            &origin.owner,
+            session,
             &TaskResult {
                 id: format!("schedule-blocked-{:x}", Sha256::digest(identity)),
                 source_run: None,
@@ -47,38 +53,38 @@ impl RunApplication {
     }
 
     fn queue_task_input(
-        &self,
-        origin: &TaskOrigin,
+        sessions: &SessionStore,
+        owner: &str,
+        session: &str,
         result: &TaskResult,
     ) -> Result<bool, ApplicationError> {
-        let Some(session) = origin.session.as_deref() else {
+        if !task_input_needs_enqueue(sessions, owner, session, &result.id)? {
             return Ok(false);
-        };
-        let sessions = crate::assistant::sessions(&self.data_root).map_err(storage)?;
-        match sessions.task_result(&origin.owner, session, &result.id) {
-            Ok(Some(_)) | Err(SessionError::Missing) => return Ok(false),
-            Ok(None) => {}
-            Err(error) => return Err(storage(error)),
         }
         sessions
-            .record_task_result(&origin.owner, session, result)
+            .record_task_result(owner, session, result)
             .map_err(storage)?;
         crate::assistant::signal(session).notify_waiters();
         Ok(true)
     }
 
     fn record_run_blocked(
-        &self,
+        sessions: &SessionStore,
         metadata: &RunMetadata,
         view: &run_access::RunView<'_>,
         event: &str,
         reason: &str,
     ) -> Result<bool, ApplicationError> {
         let origin = metadata.task.as_ref().ok_or(ApplicationError::Missing)?;
+        let Some(session) = origin.session.as_deref() else {
+            return Ok(false);
+        };
         let identity = serde_json::to_vec(&(&metadata.run_id, event, view.updated(), reason))
             .map_err(storage)?;
-        self.queue_task_input(
-            origin,
+        Self::queue_task_input(
+            sessions,
+            &origin.owner,
+            session,
             &TaskResult {
                 id: format!("task-blocked-{:x}", Sha256::digest(identity)),
                 source_run: Some(metadata.run_id.clone()),
@@ -257,6 +263,7 @@ impl RunApplication {
             self.cancel_ineligible_subscription_results().err()
         };
         let mut delivered = 0;
+        let mut sessions = None;
         for run in metadata::ids(&self.data_root)? {
             match self
                 .deliver_subscription_results(&run, workspace_root)
@@ -267,7 +274,10 @@ impl RunApplication {
                     failure.get_or_insert(error);
                 }
             }
-            match self.deliver_task_result(&run, workspace_root).await {
+            match self
+                .deliver_task_result(&run, workspace_root, &mut sessions)
+                .await
+            {
                 Ok(true) => delivered += 1,
                 Ok(false) => {}
                 Err(error) => {
@@ -287,6 +297,7 @@ impl RunApplication {
         &self,
         run: &str,
         workspace_root: &Path,
+        sessions: &mut Option<SessionStore>,
     ) -> Result<bool, ApplicationError> {
         let Some(metadata) = self.metadata(run)? else {
             return Ok(false);
@@ -297,6 +308,15 @@ impl RunApplication {
         let Some(session) = origin.session.as_deref() else {
             return Ok(false);
         };
+        let sessions = match sessions {
+            Some(sessions) => sessions,
+            None => sessions.insert(crate::assistant::sessions(&self.data_root).map_err(storage)?),
+        };
+        // The final enqueue receipt survives handling. Retention, unlike enqueue,
+        // still has to protect queued but unhandled results.
+        if !task_input_needs_enqueue(sessions, &origin.owner, session, &result_id(run))? {
+            return Ok(false);
+        }
         let Some(view) = self.read_run(run)? else {
             return Ok(false);
         };
@@ -306,7 +326,8 @@ impl RunApplication {
                 reason,
             } = view.phase()
             {
-                return self.record_run_blocked(
+                return Self::record_run_blocked(
+                    sessions,
                     &metadata,
                     &view,
                     "run.blocked",
@@ -318,28 +339,30 @@ impl RunApplication {
         if view.active() {
             return Ok(false);
         }
-        let sessions = crate::assistant::sessions(&self.data_root).map_err(storage)?;
-        let id = result_id(run);
-        if !task_result_pending(&sessions, &origin.owner, session, run)?
-            || sessions
-                .task_result(&origin.owner, session, &id)
-                .map_err(storage)?
-                .is_some()
-        {
-            return Ok(false);
-        }
         let result = match self
             .task_completion(&metadata, &view, workspace_root, false)
             .await
         {
             Ok(result) => result,
             Err(error) => {
-                self.record_run_blocked(&metadata, &view, "result.blocked", &format!("{error:?}"))?;
+                Self::record_run_blocked(
+                    sessions,
+                    &metadata,
+                    &view,
+                    "result.blocked",
+                    &format!("{error:?}"),
+                )?;
                 return Err(error);
             }
         };
         if let Err(error) = sessions.record_task_result(&origin.owner, session, &result) {
-            self.record_run_blocked(&metadata, &view, "result.blocked", &error.to_string())?;
+            Self::record_run_blocked(
+                sessions,
+                &metadata,
+                &view,
+                "result.blocked",
+                &error.to_string(),
+            )?;
             return Err(storage(error));
         }
         crate::assistant::signal(session).notify_waiters();
@@ -489,6 +512,19 @@ impl RunApplication {
             ));
         }
         Ok(())
+    }
+}
+
+fn task_input_needs_enqueue(
+    sessions: &SessionStore,
+    owner: &str,
+    session: &str,
+    id: &str,
+) -> Result<bool, ApplicationError> {
+    match sessions.task_result(owner, session, id) {
+        Ok(None) => Ok(true),
+        Ok(Some(_)) | Err(SessionError::Missing) => Ok(false),
+        Err(error) => Err(storage(error)),
     }
 }
 

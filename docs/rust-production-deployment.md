@@ -29,8 +29,15 @@ automatic retention preserves those Runs and their dedicated Artifacts; none of
 these source changes migrates or clears installed history.
 See the [retirement notice](dreaming.md).
 
-**The local 8077/5173 service now runs the scoped creator-management format-5 release.**
-The authorized [11/16 rollout](../experiments/child-graph-management-20261116/rollout-20261116/README.md)
+The recorded 11/20 local rollout for Host port 8077 adds the AgentNode completion
+fix to the 11/19 format-5 baseline with receipt-first task-result reconciliation.
+It preserves the data root, Web proxy, Bridge, and existing history. Eleven
+waiting assistants return to their original Runs and six channels reauthenticate.
+Parked invocations keep their earlier binary binding; no task is replayed or
+resent. This is not a deployment of the integrated `master` candidate. See the
+[acceptance ledger](pilot-development-plan.md#当前验收结论) for evidence and limits.
+
+The earlier authorized [11/16 rollout](../experiments/child-graph-management-20261116/rollout-20261116/README.md)
 adds creator-owned Graph deletion and the upstream shared-watcher/Run-detail fixes
 to the frozen retirement release, not other parallel source work. The matching
 Graph-task Skill is upgraded; Graphs, grants, model, schedules, subscriptions,

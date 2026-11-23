@@ -382,6 +382,15 @@ async fn terminal_results_reconcile_after_restart_without_reviving_stopped_assis
             .unwrap()
             .is_none()
     );
+    assert_eq!(restarted.run_views().unwrap().len(), 6);
+    // A durable enqueue does not depend on reopening the original Run, even
+    // when the recipient has not handled the result yet.
+    std::fs::write(
+        data.join("kernel-runs/run%2Fdone/resource.json"),
+        b"invalid",
+    )
+    .unwrap();
+    assert!(restarted.read_run("done").is_err());
     assert_eq!(
         restarted.reconcile_task_results(&workspace).await.unwrap(),
         0
@@ -390,7 +399,6 @@ async fn terminal_results_reconcile_after_restart_without_reviving_stopped_assis
         sessions.pending_task_results("owner", &alice).unwrap(),
         alice_results
     );
-    assert_eq!(restarted.run_views().unwrap().len(), 6);
 }
 
 #[tokio::test]
