@@ -144,28 +144,37 @@ impl RunApplication {
         let Some(runs) = self.kernel_owner(run)? else {
             return Ok(None);
         };
-        let mut found = None;
-        for record in runs
-            .kernel
-            .history(&anchor_runtime::graph::validator::run_resource_id(run))
-            .map_err(anchor_runtime::graph::scheduler::kernel_error)?
-        {
-            if record.verdict.is_accepted()
-                && record.stamp.principal().kind == PrincipalKind::Code
-                && record.stamp.principal().id == anchor_runtime::graph::scheduler::HOST_ID
-                && record.submission.action == Action::Request
-                && record.submission.content["control"] == "stop"
-                && let Some(value) = record.submission.content.get("assistant_handover")
-            {
-                let fact: AssistantHandoverFact =
-                    serde_json::from_value(value.clone()).map_err(storage)?;
-                if !fact.valid() || found.as_ref().is_some_and(|prior| prior != &fact) {
-                    return Err(storage("assistant handover stop evidence is inconsistent"));
-                }
-                found = Some(fact);
-            }
-        }
-        Ok(found)
+        // Handover facts need submissions, not every historical resource snapshot.
+        // Borrow the validated index without retaining or cloning those snapshots.
+        runs.kernel
+            .store()
+            .with_record_entries(
+                &anchor_runtime::graph::validator::run_resource_id(run),
+                |history| {
+                    let mut found = None;
+                    for record in history {
+                        if record.verdict.is_accepted()
+                            && record.stamp.principal().kind == PrincipalKind::Code
+                            && record.stamp.principal().id
+                                == anchor_runtime::graph::scheduler::HOST_ID
+                            && record.submission.action == Action::Request
+                            && record.submission.content["control"] == "stop"
+                            && let Some(value) = record.submission.content.get("assistant_handover")
+                        {
+                            let fact: AssistantHandoverFact =
+                                serde_json::from_value(value.clone()).map_err(storage)?;
+                            if !fact.valid() || found.as_ref().is_some_and(|prior| prior != &fact) {
+                                return Err(storage(
+                                    "assistant handover stop evidence is inconsistent",
+                                ));
+                            }
+                            found = Some(fact);
+                        }
+                    }
+                    Ok(found)
+                },
+            )
+            .map_err(|error| anchor_runtime::graph::scheduler::kernel_error(error.into()))?
     }
 }
 
