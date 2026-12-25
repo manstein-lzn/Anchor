@@ -23,7 +23,12 @@ async function apiResponse(path: string, method = 'GET', body?: unknown, signal?
   };
   const response = await send();
   if (!response.ok) {
-    const data = await response.json().catch(() => null);
+    const data = await response.json().catch(error => {
+      // A non-JSON error page still has an HTTP status; an interrupted body is
+      // not a completed response and must not trigger route compatibility reads.
+      if (error?.name === 'SyntaxError') return null;
+      throw error;
+    });
     throw new ApiError(data?.error ?? `${method} ${path} → ${response.status}`, response.status, data?.code, data?.retry);
   }
   return response;

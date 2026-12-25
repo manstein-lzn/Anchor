@@ -117,6 +117,7 @@ pub(crate) struct RunApplication {
     catalog_root: PathBuf,
     configured_graph: Option<(String, PathBuf)>,
     admission: Arc<Mutex<()>>,
+    list_slots: Arc<tokio::sync::Semaphore>,
     catalog_mutations: Arc<Mutex<()>>,
     /// The deployment's authorized dependency preparation, when it configured
     /// any. Absent means "this deployment cannot fetch or build dependencies", which is
@@ -297,6 +298,34 @@ impl RunApplication {
         })
     }
 
+    // Run and Graph lists share a bound. A waiting request can be dropped
+    // without scheduling work. An abandoned worker holds its slot until it exits.
+    async fn blocking_list<T: Send + 'static, E: From<ApplicationError> + Send + 'static>(
+        &self,
+        project: impl FnOnce(&Self, &tokio_util::sync::CancellationToken) -> Result<T, E>
+        + Send
+        + 'static,
+    ) -> Result<T, E> {
+        let permit = self
+            .list_slots
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(storage)?;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let _on_drop = cancel.clone().drop_guard();
+        let app = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            if cancel.is_cancelled() {
+                return Err(storage("list cancelled").into());
+            }
+            project(&app, &cancel)
+        })
+        .await
+        .map_err(storage)?
+    }
+
     pub(crate) fn new(data_root: PathBuf, catalog_root: PathBuf) -> Self {
         Self {
             library_root_override: None,
@@ -307,6 +336,7 @@ impl RunApplication {
             catalog_root,
             configured_graph: None,
             admission: Arc::new(Mutex::new(())),
+            list_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             catalog_mutations: Arc::new(Mutex::new(())),
             dependency_provision: None,
             runtime_configuration: None,

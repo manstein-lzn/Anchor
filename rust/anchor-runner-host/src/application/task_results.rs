@@ -20,6 +20,18 @@ pub(super) fn result_id(run: &str) -> String {
     format!("task-{:x}", Sha256::digest(run.as_bytes()))
 }
 
+pub(super) struct TaskReferences {
+    pub(super) retained: BTreeMap<String, RunMetadata>,
+    descendants: BTreeMap<String, Vec<String>>,
+}
+
+fn task_conflict() -> ApplicationError {
+    ApplicationError::Conflict(
+        "a delegated Graph task or its child is still running, or its result has not been handled"
+            .into(),
+    )
+}
+
 impl RunApplication {
     pub(crate) fn record_schedule_blocked(
         &self,
@@ -142,6 +154,21 @@ impl RunApplication {
         if runs.is_empty() {
             return Ok(());
         }
+        self.visit_subscription_runs(|run| {
+            if runs.contains(run) {
+                return Err(ApplicationError::Conflict(
+                    "a schedule subscription still retains this Run or its child".into(),
+                ));
+            }
+            Ok(())
+        })?;
+        self.check_task_reference_deletion(&|metadata, _| Ok(runs.contains(&metadata.run_id)))
+    }
+
+    pub(super) fn visit_subscription_runs(
+        &self,
+        mut visit: impl FnMut(&str) -> Result<(), ApplicationError>,
+    ) -> Result<(), ApplicationError> {
         for id in metadata::ids(&self.data_root)? {
             if let Some(metadata) = self.metadata(&id)?
                 && metadata.schedule_publication.is_some()
@@ -153,46 +180,44 @@ impl RunApplication {
                     if !seen.insert(run.clone()) {
                         continue;
                     }
-                    if runs.contains(&run) {
-                        return Err(ApplicationError::Conflict(
-                            "a schedule subscription still retains this Run or its child".into(),
-                        ));
-                    }
+                    visit(&run)?;
                     if let Some(view) = self.read_run(&run)? {
                         pending.extend(view.child_run_ids().map(str::to_owned));
                     }
                 }
             }
         }
-        self.check_task_reference_deletion(&|metadata, _| Ok(runs.contains(&metadata.run_id)))
+        Ok(())
     }
 
-    fn check_task_reference_deletion(
-        &self,
-        matches: &dyn Fn(&RunMetadata, &TaskOrigin) -> Result<bool, ApplicationError>,
-    ) -> Result<(), ApplicationError> {
+    pub(super) fn task_references(&self) -> Result<TaskReferences, ApplicationError> {
         let mut retained = BTreeMap::new();
         for run in metadata::ids(&self.data_root)? {
             if let Some(metadata) = self.metadata(&run)? {
                 retained.insert(run, metadata);
             }
         }
-        let mut descendants = BTreeMap::<&str, Vec<&str>>::new();
+        let mut descendants = BTreeMap::<String, Vec<String>>::new();
         for metadata in retained.values() {
             if let Some(source) = &metadata.graph_call {
                 descendants
-                    .entry(&source.root_run)
+                    .entry(source.root_run.clone())
                     .or_default()
-                    .push(&metadata.run_id);
+                    .push(metadata.run_id.clone());
             }
         }
-        let conflict = || {
-            ApplicationError::Conflict(
-                "a delegated Graph task or its child is still running, or its result has not been handled"
-                    .into(),
-            )
-        };
-        for metadata in retained.values() {
+        Ok(TaskReferences {
+            retained,
+            descendants,
+        })
+    }
+
+    fn check_task_reference_deletion(
+        &self,
+        matches: &dyn Fn(&RunMetadata, &TaskOrigin) -> Result<bool, ApplicationError>,
+    ) -> Result<(), ApplicationError> {
+        let references = self.task_references()?;
+        for metadata in references.retained.values() {
             let Some(origin) = metadata.task.as_ref() else {
                 continue;
             };
@@ -200,38 +225,49 @@ impl RunApplication {
                 continue;
             }
             if self.task_result_delivery_pending(metadata)? {
-                return Err(conflict());
+                return Err(task_conflict());
             }
-            let mut pending = vec![metadata.run_id.clone()];
-            pending.extend(
-                descendants
-                    .get(metadata.run_id.as_str())
-                    .into_iter()
-                    .flatten()
-                    .map(|run| (*run).to_owned()),
-            );
-            let mut seen = BTreeSet::new();
-            while let Some(run) = pending.pop() {
-                if !seen.insert(run.clone()) {
-                    continue;
-                }
-                let has_metadata = retained.contains_key(&run) || self.metadata(&run)?.is_some();
-                let Some(view) = self.read_run(&run)? else {
-                    if has_metadata {
-                        return Err(conflict());
-                    }
-                    // A completed child Graph may already have released both
-                    // its Run and metadata through the ordinary cascade.
-                    continue;
-                };
-                if !has_metadata || !view.is_settled() || view.active() {
-                    return Err(conflict());
-                }
-                // Static admission does not take the application gate. Read
-                // terminal parents' durable children to include admissions
-                // published after the initial metadata inventory.
-                pending.extend(view.child_run_ids().map(str::to_owned));
+            self.check_task_tree(&references, metadata)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_task_tree(
+        &self,
+        references: &TaskReferences,
+        metadata: &RunMetadata,
+    ) -> Result<(), ApplicationError> {
+        let mut pending = vec![metadata.run_id.clone()];
+        pending.extend(
+            references
+                .descendants
+                .get(metadata.run_id.as_str())
+                .into_iter()
+                .flatten()
+                .cloned(),
+        );
+        let mut seen = BTreeSet::new();
+        while let Some(run) = pending.pop() {
+            if !seen.insert(run.clone()) {
+                continue;
             }
+            let has_metadata =
+                references.retained.contains_key(&run) || self.metadata(&run)?.is_some();
+            let Some(view) = self.read_run(&run)? else {
+                if has_metadata {
+                    return Err(task_conflict());
+                }
+                // A completed child Graph may already have released both
+                // its Run and metadata through the ordinary cascade.
+                continue;
+            };
+            if !has_metadata || !view.is_settled() || view.active() {
+                return Err(task_conflict());
+            }
+            // Static admission does not take the application gate. Read
+            // terminal parents' durable children to include admissions
+            // published after the initial metadata inventory.
+            pending.extend(view.child_run_ids().map(str::to_owned));
         }
         Ok(())
     }

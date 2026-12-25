@@ -103,9 +103,7 @@ impl RunApplication {
         Ok(reject_legacy(&self.data_root, run_id)?)
     }
 
-    pub(in crate::application::run_access) fn run_ids(
-        &self,
-    ) -> Result<Vec<String>, ApplicationError> {
+    pub(in crate::application) fn run_ids(&self) -> Result<Vec<String>, ApplicationError> {
         let root = self.data_root.join("runs");
         match std::fs::read_dir(root) {
             Ok(entries) => {

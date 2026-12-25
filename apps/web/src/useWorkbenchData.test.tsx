@@ -3,14 +3,19 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { api } from './api';
+import { Timeline } from './Timeline';
 import { useWorkbenchData, type WorkbenchView } from './useWorkbenchData';
 
-vi.mock('./api', () => ({ api: vi.fn() }));
+vi.mock('./api', async importOriginal => ({ ...await importOriginal<typeof import('./api')>(), api: vi.fn() }));
 describe('workbench page subscriptions', () => {
   let root: Root;
   let container: HTMLDivElement;
   let state: ReturnType<typeof useWorkbenchData>;
-  const Harness = ({ view }: { view: WorkbenchView }) => { state = useWorkbenchData(view); return null; };
+  const Harness = ({ view }: { view: WorkbenchView }) => {
+    state = useWorkbenchData(view);
+    return view === 'runs' ? <Timeline data={state.timeline} windowDay={state.timelineDay} problem={state.timelineProblem} graphs={[]}
+      page={state.timelinePage} onPage={state.setTimelinePage} onRefresh={state.refresh} onSelect={() => {}} /> : null;
+  };
   const render = async (view: WorkbenchView) => act(async () => root.render(<Harness view={view} />));
   beforeEach(() => {
     vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true); vi.useFakeTimers();
@@ -127,10 +132,90 @@ describe('workbench page subscriptions', () => {
     expect(api).toHaveBeenCalledTimes(4);
   });
 
+  const timeout = new DOMException('signal timed out', 'TimeoutError');
+  const board = { runs: [{ run: 'current', graph: 'g', running: true, started: '2026-12-25T08:00:00' }], scheduled: [], schedules: [] };
+  const tick = () => act(async () => vi.advanceTimersByTimeAsync(3000));
+  const expectUnavailable = () => {
+    expect(state.timeline).toBeNull();
+    expect(state.runs).toEqual([]);
+    expect(container.querySelector('.timeline-gap, .timeline-summary, .timeline-loading')).toBeNull();
+    expect(container.textContent).not.toContain('当前没有执行中的工作流');
+    expect(container.querySelector('[role=alert]')?.textContent).toContain('重新连接');
+    expect(vi.mocked(api).mock.calls.some(([path]) => path === '/runs')).toBe(false);
+  };
+
+  it('keeps only the same window on timeout without invalidating a confirmed listener', async () => {
+    vi.setSystemTime(new Date('2026-12-25T12:00:00'));
+    vi.mocked(api).mockResolvedValueOnce({ graphs: [] }).mockResolvedValueOnce(board);
+    await render('runs');
+    const listener = { platform: 'latest', status: 'authenticated' };
+    vi.mocked(api).mockResolvedValueOnce({ graphs: [{ graph: 'g', listener }] }).mockRejectedValueOnce(timeout);
+    await tick();
+    expect(state.graphs[0].listener).toEqual(listener);
+    expect(state.problem).toBe('');
+    expect(state.timeline).toBe(board);
+    expect(container.querySelector('.summary-running strong')?.textContent).toContain('1 个');
+    expect(container.querySelector('[role=alert]')?.textContent).toMatch(/非最新.*signal timed out/);
+    await tick();
+    expect(state.timeline?.runs).toEqual([]);
+    expect(container.querySelector('[role=alert]')).toBeNull();
+    expect(vi.mocked(api).mock.calls.map(([path]) => path)).toEqual(
+      Array(3).fill(['/graphs', expect.stringContaining('/timeline?')]).flat());
+  });
+
+  it('retries an initial timeout and still publishes Graphs that finish later', async () => {
+    let resolveGraphs!: (value: unknown) => void;
+    vi.mocked(api).mockImplementationOnce(() => new Promise(resolve => { resolveGraphs = resolve; })).mockRejectedValueOnce(timeout);
+    await render('runs');
+    expectUnavailable();
+    await act(async () => resolveGraphs({ graphs: [{ graph: 'late' }] }));
+    expect(state.graphs[0].graph).toBe('late');
+    await tick();
+    expect(state.timeline).not.toBeNull();
+    expect(state.timelineProblem).toBe('');
+  });
+
+  it('does not make a cancelled timeline current on a graphs-only recovery', async () => {
+    await render('runs');
+    vi.mocked(api).mockRejectedValueOnce(new Error('catalog failed')).mockImplementationOnce(() => new Promise(() => undefined));
+    await tick();
+    expect(state.timelineProblem).toContain('catalog failed');
+    let finish!: (value: unknown) => void;
+    vi.mocked(api).mockResolvedValueOnce({ graphs: [] }).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    await tick();
+    expect(state.problem).toBe(''); expect(state.timelineProblem).toContain('catalog failed');
+    await act(async () => finish(board)); expect(state.timelineProblem).toBe('');
+  });
+
+  it.each(['page', 'midnight'])('does not render another window while loading or after a timeout at %s', async change => {
+    vi.setSystemTime(new Date('2026-12-25T23:59:58'));
+    vi.mocked(api).mockResolvedValueOnce({ graphs: [] }).mockResolvedValueOnce(board);
+    await render('runs');
+    let fail!: (error: Error) => void;
+    vi.mocked(api).mockResolvedValueOnce({ graphs: [] }).mockImplementationOnce(() => new Promise((_, reject) => { fail = reject; }));
+    if (change === 'page') {
+      vi.setSystemTime(new Date('2026-12-25T12:00:00'));
+      await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="查看更早记录"]')!.click());
+    } else await tick();
+    const path = `/timeline?days=30&before=${change === 'page' ? '2026-11-26' : '2026-12-27'}`;
+    expect(vi.mocked(api).mock.calls.at(-1)![0]).toBe(path);
+    expect(state.timeline).toBeNull();
+    expect(container.querySelector('.timeline-summary, .timeline-gap')).toBeNull();
+    await act(async () => fail(timeout));
+    expectUnavailable();
+    const started = change === 'page' ? '2026-11-20T08:00:00' : '2026-12-26T00:00:00';
+    vi.mocked(api).mockResolvedValueOnce({ graphs: [] }).mockResolvedValueOnce({ ...board,
+      runs: [{ ...board.runs[0], run: 'right-window', running: false, started }] });
+    await tick();
+    expect(vi.mocked(api).mock.calls.at(-1)![0]).toBe(path);
+    expect(container.querySelector('[data-run-id="right-window"]')).not.toBeNull();
+    expect(container.querySelector('[role=alert]')).toBeNull();
+  });
+
   it('keeps the new page request in flight when an aborted response settles late', async () => {
     const releases: ((value: unknown) => void)[] = [];
     vi.mocked(api).mockImplementation(path => path === '/graphs'
-      ? new Promise(resolve => { releases.push(resolve); }) : Promise.resolve({ runs: [] }));
+      ? new Promise(resolve => { releases.push(resolve); }) : Promise.resolve({ runs: [], schedules: [], scheduled: [] }));
     await render('graph');
     const oldSignal = vi.mocked(api).mock.calls[0][3]!;
     await render('runs');

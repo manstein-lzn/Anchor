@@ -401,7 +401,7 @@ fn timeline_keeps_late_occurrences_pending_and_limits_finite_future_plans() {
         remaining: Some(3),
         group: None,
     }];
-    let projected =
+    let (projected, _) =
         crate::api::schedules::timeline_projection(&state, now, start, end, future_end, &[])
             .unwrap();
     assert_eq!(
@@ -412,9 +412,10 @@ fn timeline_keeps_late_occurrences_pending_and_limits_finite_future_plans() {
         ["pending", "pending", "planned"]
     );
     state.schedules.lock().unwrap().items[0].enabled = false;
-    let paused =
+    let (paused, schedules) =
         crate::api::schedules::timeline_projection(&state, now, start, end, future_end, &[])
             .unwrap();
+    assert_eq!(schedules[0]["enabled"], false);
     assert!(
         paused.is_empty(),
         "paused pending times are not missed executions"
@@ -422,7 +423,7 @@ fn timeline_keeps_late_occurrences_pending_and_limits_finite_future_plans() {
     let accepted = json!({"run":"accepted", "trigger":{"schedule":"finite",
         "scheduled_at":cursor.format("%Y-%m-%dT%H:%M:%S").to_string()},
         "projection":{"phase":"settled"}});
-    let actual = crate::api::schedules::timeline_projection(
+    let (actual, _) = crate::api::schedules::timeline_projection(
         &state,
         now,
         start,
@@ -485,7 +486,7 @@ fn timeline_marks_persisted_admission_blockers_busy_across_history_pages() {
             "updated":(at - chrono::Duration::minutes(10)).format("%Y-%m-%dT%H:%M:%S").to_string(),
             "trigger":{"source":"manual"}
         });
-        let projected =
+        let (projected, _) =
             crate::api::schedules::timeline_projection(&state, now, start, end, future_end, &[run])
                 .unwrap();
         assert_eq!(projected[0]["status"], "missed_busy", "{id}");
