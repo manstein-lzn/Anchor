@@ -44,6 +44,12 @@ Run 详情的 state.error 保留字符串：failed 时与 Kernel 结算投影 re
 
 Run 详情的 `traces` 按节点与 invocation 展示本轮通知，不重复插入每轮恢复的 Session 累计历史；活动 invocation 保留当前轮工具进度。完整会话读取仍使用原有完整历史投影。详情的磁盘读取、JSON 投影和最终序列化在 blocking pool 执行，避免占住渠道和健康检查的异步线程；evidence 身份、Session 归属和文件安全校验保持。Web 明确区分加载、失败和未选择运行，失败可重试，同一 Run 刷新失败保留已加载内容；列表更新不取消在途详情，切换 Run 不接受旧请求晚到结果。
 
+运行看板直接使用 `GET /timeline` 中的当前页 Run。仅当 Host 完整返回 404、405 或 501 时，才兼容回退到 `GET /runs`。超时（含正文中断）、网络或其他请求错误不追加全量读取。按 `days/before` 匹配窗口，只有同窗口刷新失败才保留上次时间线并标明非最新；首屏、翻页或跨日未取得该窗口时不展示旧计数或空结果，失败可手动重试，轮询继续，成功清错。时间线失败不推翻 `/graphs` 已确认的监听状态，也不表示任务执行失败。计划和时点取自同一份请求内计划快照，时点与 Run 的匹配不占用调度锁。
+
+看板并行读取 `/graphs` 和 `/timeline`，分别展示结果。若 `/graphs` 失败，连接栏会报错，尚未结束的同轮读取会取消，已经返回的当前窗口时间线仍可见。此时不能由连接栏推断任务已停止，也不能由可见的 Run 推断监听正常。
+
+管理计划只使用当前窗口成功读取的计划列表。写入结束（含回执不明）即作废旧快照和在途读取；重新读取成功前或刷新失败时，弹窗保留草稿，不显示旧行、零计数或空列表结论，不允许提交。重试只读不重发写入；新建回执不明须先核对结果。编辑和删除确认绑定所见计划内容与启停状态，已观察到变更或删除时不能沿用旧草稿直接覆盖。此为客户端防护，不提供跨客户端原子条件更新。
+
 HTTP DTO 是产品投影，不直接输出执行器私有记录。未知结束时间、exit status 或来源必须保持未知；下游失败不能改变上游已提交事实。更新时间来自 Host 对已接受提交的独立观察，不读取文件 mtime。
 
 Run 列表、详情、时间线、子调用及 Pilot Run 查询共用 `projection: {phase,waiting_for?,outcome?,reason,active,superseded?,actions:{pause,stop,resume,abandon},updated}`。phase 为 executing / waiting / settled；waiting 才含 human / child / effect，settled 才含 done / failed / escalated / unknown / aborted。`superseded` 只在同一会话已有更新的 Run 接替它时出现且为 true，此时 Run 不会再执行。旧顶层 status、state.status 和 control_requested、投影 terminal/quiescent/needs_attention 均退出对外 Run 契约；Session Turn、投递、监听与节点结果的状态仍属各自事实。

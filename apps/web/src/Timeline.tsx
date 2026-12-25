@@ -82,9 +82,9 @@ const placeEntries = (items: Entry[], date: Date): PlacedEntry[] => {
   });
 };
 
-export function Timeline({ data, graphs, graphColors: sharedGraphColors, page, onPage, onSelect, onOpenRun, onRefresh, onSessions, problem = '' }: {
-  data: TimelineData | null; graphs: string[]; graphColors?: Record<string, string>; page: number; onPage: (page: number) => void;
-  onSelect: (run: OurRun) => void; onOpenRun?: (run: string, graph: string) => void; onRefresh: () => void; onSessions?: () => void; problem?: string;
+export function Timeline({ data, windowDay, graphs, graphColors: sharedGraphColors, page, onPage, onSelect, onOpenRun, onRefresh, onSessions, problem = '' }: {
+  data: TimelineData | null; windowDay?: number; graphs: string[]; graphColors?: Record<string, string>; page: number; onPage: (page: number) => void;
+  onSelect: (run: OurRun) => void; onOpenRun?: (run: string, graph: string) => void; onRefresh: (after?: 'scheduleWrite') => void; onSessions?: () => void; problem?: string;
 }) {
   const [graphFilter, setGraphFilter] = useState('');
   const [filter, setFilter] = useState<Filter>('all');
@@ -129,7 +129,8 @@ export function Timeline({ data, graphs, graphColors: sharedGraphColors, page, o
     };
   }, [hint]);
   useEffect(() => { const timer = window.setInterval(() => setNow(Date.now()), 15000); return () => clearInterval(timer); }, []);
-  const today = new Date(now); today.setHours(0, 0, 0, 0);
+  // The 15-second progress clock must not move an old response into a new day.
+  const today = new Date(windowDay ?? now); today.setHours(0, 0, 0, 0);
   const todayKey = day(today);
   const first = addDays(today, -29 - page * 30);
   const last = addDays(today, -page * 30);
@@ -192,15 +193,23 @@ export function Timeline({ data, graphs, graphColors: sharedGraphColors, page, o
   return <main className="timeline-board">
     <header className="timeline-header">
       <div className="timeline-title"><h2>运行看板</h2><p>运行进度与定时计划</p></div>
-      <div className="timeline-actions">{onSessions && <button onClick={onSessions}><Radio size={16} />消息会话</button>}<button disabled={!scheduling} title={!scheduling ? '定时计划尚未由此运行时托管' : undefined} onClick={() => { setScheduleOpen(true); }}><CalendarDays size={16} />管理计划 <span className="count">{data?.schedules.length ?? 0}</span></button>
-        <button className="primary" disabled={!graphs.length || !scheduling} title={!scheduling ? '定时计划尚未由此运行时托管' : undefined} onClick={() => { setScheduleOpen(true); }}><Plus size={16} />添加计划</button></div>
+      <div className="timeline-actions">
+        {onSessions && <button onClick={onSessions}><Radio size={16} />消息会话</button>}
+        {data && <>
+          <button disabled={!scheduling} title={!scheduling ? '定时计划尚未由此运行时托管' : undefined} onClick={() => { setScheduleOpen(true); }}><CalendarDays size={16} />管理计划 <span className="count">{data.schedules.length}</span></button>
+          <button className="primary" disabled={!graphs.length || !scheduling} title={!scheduling ? '定时计划尚未由此运行时托管' : undefined} onClick={() => { setScheduleOpen(true); }}><Plus size={16} />添加计划</button>
+        </>}
+      </div>
     </header>
-    <section className="timeline-summary" aria-label="运行概览">
-      <button className="summary-card summary-running" onClick={() => { reset(); setFilter('executing'); onPage(0); }}><span><Activity size={15} />正在运行</span><strong>{data ? running.length : '—'}<small> 个</small></strong><small>{running[0]?.graph ?? '当前没有执行中的工作流'}</small></button>
+    {problem && <p className="timeline-error" role="alert">
+      {data ? '刷新失败，显示上次成功读取的数据（非最新）' : '运行时间线无法加载'}：{problem} <button onClick={() => onRefresh()}>重新连接</button>
+    </p>}
+    {data && <section className="timeline-summary" aria-label="运行概览">
+      <button className="summary-card summary-running" onClick={() => { reset(); setFilter('executing'); onPage(0); }}><span><Activity size={15} />正在运行</span><strong>{running.length}<small> 个</small></strong><small>{running[0]?.graph ?? '当前没有执行中的工作流'}</small></button>
       <button className="summary-card" onClick={() => { reset(); setFilter('planned'); onPage(0); }}><span><Clock3 size={15} />下一次计划</span><strong>{nextPlan ? clockText(nextPlan.next_at) : '—'}</strong><small>{nextPlan ? `${dateText(nextPlan.next_at)} · ${nextPlan.graph}` : '尚未安排未来运行'}</small></button>
-      <button className="summary-card" onClick={() => { reset(); onPage(0); focusToday(); }}><span><CalendarDays size={15} />今天启动</span><strong>{data ? todayRuns.length : '—'}<small> 次</small></strong><small>{todayRuns.filter(run => run.projection?.outcome === 'done').length} 次已完成</small></button>
-      <button className={`summary-card ${issues.length ? 'summary-alert' : ''}`} onClick={() => setFilter('attention')}><span>需要注意</span><strong>{data ? issues.length : '—'}<small> 项</small></strong><small>本页历史 · 失败、中断或错过</small></button>
-    </section>
+      <button className="summary-card" onClick={() => { reset(); onPage(0); focusToday(); }}><span><CalendarDays size={15} />今天启动</span><strong>{todayRuns.length}<small> 次</small></strong><small>{todayRuns.filter(run => run.projection?.outcome === 'done').length} 次已完成</small></button>
+      <button className={`summary-card ${issues.length ? 'summary-alert' : ''}`} onClick={() => setFilter('attention')}><span>需要注意</span><strong>{issues.length}<small> 项</small></strong><small>本页历史 · 失败、中断或错过</small></button>
+    </section>}
 
     <section className="timeline-panel" aria-label="运行时间线">
       <div className="timeline-toolbar">
@@ -224,8 +233,8 @@ export function Timeline({ data, graphs, graphColors: sharedGraphColors, page, o
         </div>
         <label className="timeline-expand"><input type="checkbox" checked={expanded} onChange={event => setExpanded(event.target.checked)} />展开空白日期</label>
       </div>
-      {problem && <p className="timeline-error" role="status">数据暂未更新。<button onClick={onRefresh}>重新连接</button></p>}
-      {!data ? <p className="timeline-loading">{problem ? '无法加载运行记录' : '正在读取运行记录…'}</p> : <>
+      {!data && !problem && <p className="timeline-loading">正在读取运行记录…</p>}
+      {data && <>
         <div className="timeline-surface" ref={surface} tabIndex={0} aria-label="可滚动的每日时间线">
           <div className="timeline-scale"><span>日期 / 工作流</span><div>{[0, 6, 12, 18, 24].map(hour => <b key={hour} style={{ left: `${hour / 24 * 100}%` }}>{String(hour).padStart(2, '0')}:00</b>)}</div></div>
           {rowData.map((row, index) => {
@@ -276,7 +285,8 @@ export function Timeline({ data, graphs, graphColors: sharedGraphColors, page, o
       {hint && <><strong>{hint.entry.graph}</strong><small>{sourceText(hint.entry.source)} · {clockText(hint.entry.start)} · {statusText(hint.entry.run ? hint.entry.run.projection : hint.entry.status)}{hint.entry.run && (hint.entry.run.running || hasRunEnd(hint.entry.run)) ? ` · ${duration(hint.entry.end - hint.entry.start)}` : ''}</small></>}
     </div>
     {selected && <RunPreview key={selected.id} entry={selected} data={data} onClose={() => setSelected(null)} onOpen={onSelect} onOpenRun={onOpenRun} />}
-    {scheduleOpen && <ScheduleManager graphs={graphs} schedules={data?.schedules ?? []} refresh={onRefresh} close={() => setScheduleOpen(false)} />}
+    {scheduleOpen && <ScheduleManager graphs={graphs} schedules={data?.schedules} refresh={onRefresh} close={() => setScheduleOpen(false)}
+      problem={scheduling ? problem : '定时计划尚未由此运行时托管'} />}
   </main>;
 }
 
