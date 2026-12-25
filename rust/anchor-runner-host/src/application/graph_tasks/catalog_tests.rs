@@ -122,20 +122,24 @@ impl Task {
     }
 
     fn admit(&self, id: &str, request: &str) {
-        let (_, bundle) = self.app.load_graph(&self.graph).unwrap();
+        self.admit_in(&self.graph, id, request);
+    }
+
+    fn admit_in(&self, graph: &str, id: &str, request: &str) {
+        let (_, bundle) = self.app.load_graph(graph).unwrap();
         let record = GraphRunRecord::create_with_id(bundle.snapshot, json!({}), id).unwrap();
         fixtures::create(&self.app, &record);
         let mut metadata = RunMetadata::new(
             id.into(),
-            self.graph.clone(),
+            graph.into(),
             record.graph_digest,
-            &self.app.graph_bundle_path(&self.graph),
+            &self.app.graph_bundle_path(graph),
         )
         .unwrap();
         metadata.task = Some(self.origin.clone());
         metadata.request = Some(crate::application::run_access::admission_request(
             request.into(),
-            &self.graph,
+            graph,
             &json!({}),
             &None,
         ));
@@ -321,9 +325,11 @@ async fn direct_tasks_collect_only_after_success_and_handling_and_return_for_reu
     drop(task.app);
     let reopened = RunApplication::new(data_root, catalog_root);
     assert!(
-        reopened
-            .completed_task_graphs(&[task.graph.clone()])
-            .is_empty(),
+        reopened.list_graphs().await.unwrap()["graphs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|graph| graph.get("completed_task").is_none()),
         "missing schedule authority cannot prove absence of plans"
     );
     task.app = reopened.with_schedule_management(task.plans.clone());
@@ -376,6 +382,10 @@ async fn completed_once_reappears_for_new_plans_runs_recurrence_or_unconfirmed_o
         "old successful Run cannot stand in for another occurrence"
     );
     task.plans.0.lock().unwrap()[0].request_id = "occurrence".into();
+    let mut reserved = task.app.metadata("task-run").unwrap().unwrap();
+    reserved.run_id = "reserved".into();
+    metadata::save(&task.app.data_root, &reserved).unwrap();
+    assert!(task.collected().await, "metadata alone is not an admission");
     task.admit("new-run", "new-request");
     assert!(!task.collected().await);
     fixtures::finish(&task.app, "new-run");
@@ -429,5 +439,79 @@ async fn failed_once_tasks_are_not_hidden_as_successful_completions() {
     fixtures::fail(&task.app, "task-run", "work", "fixture failure");
     task.queue("task-run");
     task.handle("result");
+    assert!(!task.collected().await);
+}
+
+#[tokio::test]
+async fn catalog_shares_neither_completion_between_tasks_nor_receipts_between_requests() {
+    let task = Task::new().await;
+    task.finish().await;
+    let other = task
+        .app
+        .create_task_graph(&task.origin, command(false), "other".into())
+        .await
+        .unwrap();
+    let graph = other["graph"].as_str().unwrap();
+    task.admit_in(graph, "other-run", "direct");
+    fixtures::finish(&task.app, "other-run");
+    task.queue("other-run");
+    let completed = |listing: Value| {
+        listing["graphs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|g| g["completed_task"] == true)
+            .map(|g| g["graph"].as_str().unwrap().to_owned())
+            .collect::<BTreeSet<_>>()
+    };
+    assert_eq!(
+        completed(task.app.list_graphs().await.unwrap()),
+        BTreeSet::from([task.graph.clone()])
+    );
+    task.handle("other-result");
+    assert_eq!(
+        completed(task.app.list_graphs().await.unwrap()),
+        BTreeSet::from([task.graph.clone(), graph.to_owned()])
+    );
+
+    // The current catalog no longer calls this task. An older unfinished
+    // snapshot (even one without metadata) still references just this identity.
+    write(&task.app, "caller", &call(graph));
+    let (_, bundle) = task.app.load_graph("caller").unwrap();
+    let record = GraphRunRecord::create_with_id(bundle.snapshot, json!({}), "caller-run").unwrap();
+    fixtures::create(&task.app, &record);
+    write(&task.app, "caller", &command(false));
+    assert_eq!(
+        completed(task.app.list_graphs().await.unwrap()),
+        BTreeSet::from([task.graph.clone()])
+    );
+
+    // An unreadable reference inventory is not proof of completion.
+    std::fs::write(
+        task.app.data_root.join("run-metadata/broken.json"),
+        b"not json",
+    )
+    .unwrap();
+    assert!(completed(task.app.list_graphs().await.unwrap()).is_empty());
+}
+
+#[tokio::test]
+async fn catalog_checks_descendants_even_when_only_their_metadata_is_published() {
+    let task = Task::new().await;
+    task.finish().await;
+    let mut child = task.app.metadata("task-run").unwrap().unwrap();
+    child.run_id = "child".into();
+    child.task = None;
+    child.request = None;
+    child.graph_call = Some(metadata::GraphCallSource {
+        parent_run: "task-run".into(),
+        parent_graph: task.graph.clone(),
+        parent_graph_digest: child.graph_digest.clone(),
+        root_run: "task-run".into(),
+        mode: "detach".into(),
+        node: "work".into(),
+        invocation: 1,
+    });
+    metadata::save(&task.app.data_root, &child).unwrap();
     assert!(!task.collected().await);
 }

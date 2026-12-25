@@ -2,6 +2,10 @@ use super::{ApplicationError, RunApplication, RunMetadata, metadata, storage};
 
 impl RunApplication {
     pub(crate) async fn active_runs(&self, graph: Option<&str>) -> Vec<String> {
+        self.active_run_ids(graph)
+    }
+
+    pub(super) fn active_run_ids(&self, graph: Option<&str>) -> Vec<String> {
         let graph_path = graph.and_then(|name| {
             crate::run_metadata::graph_identity(&self.graph_bundle_path(name)).ok()
         });
@@ -15,7 +19,7 @@ impl RunApplication {
                         == Some(path)
                 })
             });
-            if matches_graph && self.run_is_active(&id).await {
+            if matches_graph && self.registered_run_is_active(&id) {
                 ids.push(id);
             }
         }
@@ -25,6 +29,10 @@ impl RunApplication {
     }
 
     pub(crate) async fn run_is_active(&self, run_id: &str) -> bool {
+        self.registered_run_is_active(run_id)
+    }
+
+    fn registered_run_is_active(&self, run_id: &str) -> bool {
         self.read_run(run_id)
             .ok()
             .flatten()

@@ -1,129 +1,204 @@
 //! Completed task visibility is a projection of ownership, plans and Runs;
 //! no archive marker can outlive a newly admitted task or an edited Graph.
 use super::*;
-use crate::application::{
-    run_access::RunOutcome, run_access::RunPhase, scheduling::GraphScheduleReference,
-};
+use crate::application::{scheduling::GraphScheduleReference, storage, task_results};
+use anchor_platform_session::SessionError;
+use tokio_util::sync::CancellationToken;
+
+// A missing Session was explicitly deleted after checking its references. An
+// existing Session with no receipt for a Run is *not* evidence of delivery.
+#[derive(Default)]
+struct CatalogReceipts {
+    settled: BTreeMap<(String, String), Option<BTreeSet<String>>>,
+}
+
+impl CatalogReceipts {
+    fn handled(
+        &mut self,
+        app: &RunApplication,
+        origin: &TaskOrigin,
+        run: &str,
+    ) -> Result<bool, ApplicationError> {
+        let Some(session) = &origin.session else {
+            return Ok(true);
+        };
+        let key = (origin.owner.clone(), session.clone());
+        let ids = match self.settled.entry(key) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let sessions = crate::assistant::sessions(&app.data_root).map_err(storage)?;
+                entry.insert(
+                    match sessions.settled_task_result_ids(&origin.owner, session) {
+                        Ok(ids) => Some(ids),
+                        Err(SessionError::Missing) => None,
+                        Err(error) => return Err(storage(error)),
+                    },
+                )
+            }
+        };
+        Ok(ids
+            .as_ref()
+            .is_none_or(|ids| ids.contains(&task_results::result_id(run))))
+    }
+}
 
 impl RunApplication {
     pub(in crate::application) fn completed_task_graphs(
         &self,
         names: &[String],
-    ) -> BTreeSet<String> {
-        let Some(schedules) = self
-            .schedules
-            .as_ref()
-            .and_then(|port| port.graph_references().ok())
+        schedules: Option<&[GraphScheduleReference]>,
+        cancel: &CancellationToken,
+    ) -> Result<BTreeSet<String>, ApplicationError> {
+        let Some(schedules) = schedules else {
+            return Ok(BTreeSet::new());
+        };
+        let channels = self.channel_snapshots()?;
+        let graphs::ImpactScan::Read {
+            bundles,
+            considered,
+            total,
+            missing,
+        } = self.impact_scan()
         else {
-            return BTreeSet::new();
+            return Ok(BTreeSet::new());
         };
-        let Ok(channels) = self.channel_snapshots() else {
-            return BTreeSet::new();
-        };
-        let selected = match self.impact_scan() {
-            graphs::ImpactScan::Read {
-                bundles,
-                considered,
-                total,
-                missing,
-            } => {
-                if graphs::coverage_of(considered, total, missing)
-                    != graphs::ImpactCoverage::Complete
-                {
-                    return BTreeSet::new();
-                }
-                bundles
+        if graphs::coverage_of(considered, total, missing) != graphs::ImpactCoverage::Complete {
+            return Ok(BTreeSet::new());
+        }
+        let mut called = BTreeSet::new();
+        let mut selected = BTreeSet::new();
+        for (_, bundle) in bundles {
+            for target in self.snapshot_call_targets(&bundle.snapshot) {
+                called.insert(target?);
+            }
+            selected.extend(
+                bundle
+                    .snapshot
+                    .nodes
                     .into_iter()
-                    .flat_map(|(_, bundle)| {
-                        bundle
-                            .snapshot
-                            .nodes
-                            .into_iter()
-                            .flat_map(|node| node.plugins)
-                            .filter_map(|plugin| plugin.graph_tasks)
-                            .flat_map(|policy| policy.graphs)
-                    })
-                    .collect::<BTreeSet<_>>()
-            }
-            _ => return BTreeSet::new(),
-        };
-        names
-            .iter()
-            .filter(|name| {
-                !selected.contains(*name)
-                    && !channels.iter().any(|channel| channel.graph == **name)
-                    && self.completed_once_task(name, &schedules).unwrap_or(false)
-            })
-            .cloned()
-            .collect()
-    }
-
-    fn completed_once_task(
-        &self,
-        graph: &str,
-        schedules: &[GraphScheduleReference],
-    ) -> Result<bool, ApplicationError> {
-        let Some(owned) = self.task_graph_ownership_record(graph)? else {
-            return Ok(false);
-        };
-        if owned.graph != graph
-            || self
-                .configured_graph
-                .as_ref()
-                .is_some_and(|(name, _)| name == graph)
-        {
-            return Ok(false);
+                    .flat_map(|node| node.plugins)
+                    .filter_map(|plugin| plugin.graph_tasks)
+                    .flat_map(|policy| policy.graphs),
+            );
         }
-        let plans = schedules
-            .iter()
-            .filter(|plan| plan.graph == graph)
-            .collect::<Vec<_>>();
-        if plans.iter().any(|plan| !plan.once || plan.enabled) {
-            return Ok(false);
-        }
-        let (path, bundle) = self.load_graph(graph).map_err(invalid)?;
-        let identity = crate::run_metadata::graph_identity(&path)?;
-        if !self.graph_callers(&identity)?.is_empty() {
-            return Ok(false);
-        }
-        let digest = bundle.snapshot.digest()?;
-        let runs = self.runs_for_graph(&identity)?;
-        let mut accepted = BTreeSet::new();
-        let mut ids = BTreeSet::new();
-        for (id, view) in runs {
-            if view.active()
-                || !matches!(
-                    view.phase(),
-                    RunPhase::Settled {
-                        outcome: RunOutcome::Done,
-                        ..
-                    }
-                )
+        let mut candidates = Vec::new();
+        let mut successful = BTreeMap::<_, Vec<&str>>::new();
+        for name in names {
+            if selected.contains(name)
+                || channels.iter().any(|channel| channel.graph == *name)
+                || self
+                    .configured_graph
+                    .as_ref()
+                    .is_some_and(|(graph, _)| name == graph)
+                || schedules
+                    .iter()
+                    .any(|plan| plan.graph == *name && (!plan.once || plan.enabled))
             {
-                return Ok(false);
+                continue;
             }
-            let metadata = self.metadata(&id)?.ok_or(ApplicationError::Missing)?;
-            let Some(origin) = metadata.task.as_ref() else {
-                return Ok(false);
+            let Ok(Some(owned)) = self.task_graph_ownership_record(name) else {
+                continue;
             };
-            if origin.scope_key() != owned.scope
-                || crate::run_metadata::graph_identity(&self.graph_bundle_path(&origin.graph))?
-                    != owned.source
-                || metadata.graph_digest != digest
+            let Ok(identity) = crate::run_metadata::graph_identity(&self.graph_bundle_path(name))
+            else {
+                continue;
+            };
+            if owned.graph == *name && !called.contains(&identity) {
+                successful.entry(identity.clone()).or_default();
+                candidates.push((owned, identity));
+            }
+        }
+        if candidates.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+
+        // Stream each Run once for all candidate identities. Static calls in
+        // unfinished snapshots count even after the caller's definition changes.
+        let run_ids = self.run_ids()?;
+        for id in &run_ids {
+            if cancel.is_cancelled() {
+                return Err(storage("Graph list cancelled"));
+            }
+            let Some(view) = self.read_run(id)? else {
+                return Ok(BTreeSet::new());
+            };
+            if !view.is_settled() || view.active() {
+                for target in self.snapshot_call_targets(view.progress().snapshot) {
+                    successful.remove(&target?);
+                }
+            }
+            if let Some(metadata) = self.metadata(id)? {
+                let identity = crate::run_metadata::graph_identity(&metadata.bundle_source)?;
+                if view.active() || !view.has_succeeded() {
+                    successful.remove(&identity);
+                } else if let Some(ids) = successful.get_mut(&identity) {
+                    ids.push(id);
+                }
+            }
+        }
+        let mut retained = BTreeSet::new();
+        self.visit_subscription_runs(|run| {
+            retained.insert(run.to_owned());
+            Ok(())
+        })?;
+        let references = self.task_references()?;
+        let mut receipts = CatalogReceipts::default();
+        let mut completed = BTreeSet::new();
+        'graph: for (owned, identity) in candidates {
+            let Some(ids) = successful.get(&identity) else {
+                continue;
+            };
+            if ids.is_empty() || ids.iter().any(|id| retained.contains(*id)) {
+                continue;
+            }
+            let Ok((_, bundle)) = self.load_graph(&owned.graph) else {
+                continue;
+            };
+            let Ok(digest) = bundle.snapshot.digest() else {
+                continue;
+            };
+            let mut accepted = BTreeSet::new();
+            // Failure to prove any individual task complete keeps it visible.
+            for &id in ids {
+                if cancel.is_cancelled() {
+                    return Err(storage("Graph list cancelled"));
+                }
+                let Some(metadata) = references.retained.get(id) else {
+                    continue 'graph;
+                };
+                let Some(origin) = metadata.task.as_ref() else {
+                    continue 'graph;
+                };
+                if origin.scope_key() != owned.scope
+                    || crate::run_metadata::graph_identity(&self.graph_bundle_path(&origin.graph))
+                        .as_ref()
+                        .ok()
+                        != Some(&owned.source)
+                    || metadata.graph_digest != digest
+                    || !receipts.handled(self, origin, id).unwrap_or(false)
+                    || self.check_task_tree(&references, metadata).is_err()
+                {
+                    continue 'graph;
+                }
+                if let Some(request) = &metadata.request {
+                    accepted.insert(&request.id);
+                }
+            }
+            // Direct tasks need no plan. Each retained once plan still needs its
+            // exact successful admission; an unused draft is not complete.
+            if schedules
+                .iter()
+                .filter(|plan| plan.graph == owned.graph)
+                .all(|plan| accepted.contains(&plan.request_id))
             {
-                return Ok(false);
+                completed.insert(owned.graph);
             }
-            if let Some(request) = metadata.request {
-                accepted.insert(request.id);
-            }
-            ids.insert(id);
         }
-        // Direct tasks need no plan, but an unused draft is not completed.
-        // Each retained once plan still needs its exact successful admission.
-        if ids.is_empty() || !plans.iter().all(|plan| accepted.contains(&plan.request_id)) {
-            return Ok(false);
+        // A Run admitted before an earlier result was handled may also call
+        // another candidate. Recheck just the IDs; let the next poll recompute.
+        if !completed.is_empty() && self.run_ids()? != run_ids {
+            completed.clear();
         }
-        self.check_task_runs_deletion(&ids)?;
-        Ok(true)
+        Ok(completed)
     }
 }

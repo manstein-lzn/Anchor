@@ -32,7 +32,7 @@ Graph 联网策略由节点的 `plugins` 引用承载：`{id:"network",network:"
 
 `GET /graphs` 保留完整有效目录，并从已读取定义投影 `objective`；定义不可读时省略，不补造名称。Web 列表、编辑器标题、选择器和关系引用只显示既有 Graph 名称（`graph`），不把 `objective` 用途说明当作名称，也不显示第二层描述。搜索仍同时匹配名称与用途说明；目标正文保留在原编辑字段中。选择、路由、操作、授权和计划仍使用原 ID，不改写 Graph 定义或新增名称事实。已成功收束的一次性任务项可附 `completed_task:true`；省略或 false 均留在主列表。该字段由应用服务按任务归属、现有计划、真实 Run、结果处理及共享引用派生，规则见[Graph 任务](architecture.md#按需-graph-任务与结果输入)，不能由前端按名称或时间自行推断。Web 默认将标记项收进“已完成的一次性任务”，保留展开、搜索、定义和运行历史入口；主列表计数不包含收纳项。再次安排或执行时投影撤销标记，不写归档状态。单图读取和运行历史不因收纳消失，计划及持久文件不因此清理。
 
-目录另可附 `task_source: GraphID` 和 `schedule_summary:{total,enabled,recurring}`。前者由既有有效任务创建记录的来源身份与当前目录匹配，不按 ID 前缀推断，不返回宿主路径、Session 或 scope；未知来源不分组。后者复用计划管理端口，`recurring` 包含停用的周期计划；无计划或计划读取失败时省略摘要，不能因此隐藏 Graph。Web 将未完成任务折叠到可解析的创建来源下；缺失、自引用、循环来源以及已收纳来源的未完成任务保留根入口。搜索命中子项或选中子项时展开该来源，已完成项仍使用独立收纳区。长用途说明仅在展示处截断，工具提示保留全文，编辑标题保留稳定 ID。
+目录另可附 `task_source: GraphID` 和 `schedule_summary:{total,enabled,recurring}`。前者由既有有效任务创建记录的来源身份与当前目录匹配，不按 ID 前缀推断，不返回宿主路径、Session 或 scope；未知来源不分组。后者与 `completed_task` 使用同一次计划读取，`recurring` 包含停用的周期计划；无计划或计划读取失败时省略摘要，不能因此隐藏 Graph。计划、共享引用或结果处理情况无法核实时，不标记任务完成。Web 将未完成任务折叠到可解析的创建来源下；缺失、自引用、循环来源以及已收纳来源的未完成任务保留根入口。搜索命中子项或选中子项时展开该来源，已完成项仍使用独立收纳区。长用途说明仅在展示处截断，工具提示保留全文，编辑标题保留稳定 ID。
 
 `GET /graph-relations` 返回 `graphs:[{graph,objective?,task_source?,schedules}]`、`calls:[{graph,node,op,target,mode}]`、`subscriptions:[{graph,target,schedule,active,authorized,not_before?}]`。调用来自保存定义，订阅左侧 `graph` 为消费者、右侧 `target` 为生产者；只包含当前 HTTP `private_owner` 可见且两端在当前目录中的订阅，不返回 Session、收件人、指令或生产输入。撤订与授权失效分别保留真实状态；事实损坏返回读取错误，不伪装为空关系。投影在现有目录发布锁下读取，HTTP 只派生身份与映射响应。三类关系分别展示，共享生产者不会因被订阅成为消费者的子图；分组不赋予执行权限、不引入级联删除或新所有权事实。
 
