@@ -441,15 +441,22 @@ pub(super) fn timeline_projection(
     end: NaiveDateTime,
     future_end: NaiveDateTime,
     runs: &[Value],
-) -> Result<Vec<Value>, HttpResponse> {
-    let schedules = state.schedules.lock().map_err(|_| {
-        error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "schedule store unavailable",
-        )
-    })?;
+) -> Result<(Vec<Value>, Vec<Value>), HttpResponse> {
+    // One schedule snapshot for both fields. Never hold the scheduler lock while
+    // matching every occurrence against Run history.
+    let items = state
+        .schedules
+        .lock()
+        .map_err(|_| {
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "schedule store unavailable",
+            )
+        })?
+        .items
+        .clone();
     let mut projected = Vec::new();
-    for item in &schedules.items {
+    for item in &items {
         let created = parse_local_datetime(&item.created_at)
             .map_err(|message| error(StatusCode::INTERNAL_SERVER_ERROR, message))?;
         let cursor = parse_local_datetime(&item.next_at)
@@ -541,24 +548,7 @@ pub(super) fn timeline_projection(
             );
         }
     }
-    Ok(projected)
-}
-
-#[allow(clippy::result_large_err)]
-pub(super) fn timeline_schedules(state: &ApiState) -> Result<Value, HttpResponse> {
-    let store = state.schedules.lock().map_err(|_| {
-        error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "schedule store unavailable",
-        )
-    })?;
-    Ok(json!(
-        store
-            .items
-            .iter()
-            .map(schedule_projection)
-            .collect::<Vec<_>>()
-    ))
+    Ok((projected, items.iter().map(schedule_projection).collect()))
 }
 
 fn parse_projected_time(value: &str) -> Option<NaiveDateTime> {

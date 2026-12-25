@@ -1,6 +1,14 @@
 use super::*;
 use anchor_platform_session::SessionStore;
 use std::collections::BTreeSet;
+use tokio_util::sync::CancellationToken;
+
+/// Advisory, request-local candidates only. Writes always consult live metadata.
+#[derive(Default)]
+pub(super) struct ListLineage {
+    successors: BTreeMap<String, Vec<String>>,
+    resolved: BTreeMap<String, Option<String>>,
+}
 
 pub(crate) const WECOM_REPLY_KIND: &str = "wecom_reply";
 pub(crate) const WECOM_REPLY_KEY_PREFIX: &str = "channel-wecom-reply:";
@@ -113,10 +121,14 @@ impl RunApplication {
         &self,
         run_id: &str,
     ) -> Result<bool, ApplicationError> {
+        self.has_admitted_successor(&self.conversation_successors(run_id)?)
+    }
+
+    fn has_admitted_successor(&self, candidates: &[String]) -> Result<bool, ApplicationError> {
         // Metadata also reserves pending handovers; only an admitted successor
         // supersedes execution. Unrelated Run history is not part of this fact.
-        for id in self.conversation_successors(run_id)? {
-            if self.read_run(&id)?.is_some() {
+        for id in candidates {
+            if self.read_run(id)?.is_some() {
                 return Ok(true);
             }
         }
@@ -193,15 +205,36 @@ impl RunApplication {
             if id == run_id {
                 continue;
             }
-            if self
-                .metadata(&id)?
-                .and_then(|metadata| metadata.conversation)
-                .is_some_and(|source| source.previous_run.as_deref() == Some(run_id))
-            {
+            if self.conversation_predecessor(&id)?.as_deref() == Some(run_id) {
                 successors.push(id);
             }
         }
         Ok(successors)
+    }
+
+    fn conversation_predecessor(&self, id: &str) -> Result<Option<String>, ApplicationError> {
+        Ok(self
+            .metadata(id)?
+            .and_then(|m| m.conversation)
+            .and_then(|c| c.previous_run))
+    }
+
+    pub(super) fn list_lineage(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<ListLineage, ApplicationError> {
+        let mut index = ListLineage::default();
+        for id in crate::run_metadata::ids(&self.data_root)? {
+            if cancel.is_cancelled() {
+                return Err(storage("Run list cancelled"));
+            }
+            if let Some(previous) = self.conversation_predecessor(&id)?
+                && previous != id
+            {
+                index.successors.entry(previous).or_default().push(id);
+            }
+        }
+        Ok(index)
     }
 
     fn ensure_current_assistant_is_replaced(
@@ -227,17 +260,28 @@ impl RunApplication {
     pub(super) fn superseded_conversation_ancestor(
         &self,
         run_id: &str,
+        index: Option<&mut ListLineage>,
     ) -> Result<Option<String>, ApplicationError> {
         let mut ancestor = Some(run_id.to_owned());
         let mut seen = BTreeSet::new();
-        while let Some(id) = ancestor {
+        let result = loop {
+            let Some(id) = ancestor else { break None };
+            if let Some(cached) = index.as_ref().and_then(|i| i.resolved.get(&id)) {
+                break cached.clone();
+            }
             if !seen.insert(id.clone()) {
                 return Err(ApplicationError::Invalid(
                     "Graph call parent lineage contains a cycle".into(),
                 ));
             }
-            if self.has_conversation_successor(&id)? {
-                return Ok(Some(id));
+            let superseded = match &index {
+                Some(i) => {
+                    self.has_admitted_successor(i.successors.get(&id).map_or(&[], Vec::as_slice))?
+                }
+                None => self.has_conversation_successor(&id)?,
+            };
+            if superseded {
+                break Some(id);
             }
             // Only wait calls remain part of the caller's execution. A detach
             // boundary has independent authority and may outlive later messages.
@@ -246,15 +290,24 @@ impl RunApplication {
                 .and_then(|metadata| metadata.graph_call)
                 .filter(|source| source.mode == "wait")
                 .map(|source| source.parent_run);
+        };
+        if let Some(index) = index {
+            // Every visited wait ancestor reached the same first takeover (or none).
+            index
+                .resolved
+                .extend(seen.into_iter().map(|id| (id, result.clone())));
         }
-        Ok(None)
+        Ok(result)
     }
 
     pub(super) fn reject_superseded_conversation_execution(
         &self,
         run_id: &str,
     ) -> Result<(), ApplicationError> {
-        if self.superseded_conversation_ancestor(run_id)?.is_some() {
+        if self
+            .superseded_conversation_ancestor(run_id, None)?
+            .is_some()
+        {
             return Err(ApplicationError::Conflict(
                 "Run belongs to a previous turn of a conversation".into(),
             ));

@@ -79,15 +79,10 @@ pub(super) async fn trigger_as_owner(
     ))
 }
 
-pub(super) async fn list_runs(State(state): State<ApiState>) -> Result<Json<Value>, HttpResponse> {
-    Ok(Json(json!({"runs":projected_runs(&state).await?})))
-}
-
-#[allow(clippy::result_large_err)]
-pub(super) async fn projected_runs(state: &ApiState) -> Result<Vec<Value>, HttpResponse> {
+pub(super) async fn list_runs(State(state): State<ApiState>) -> Result<HttpResponse, HttpResponse> {
     state
         .application
-        .projected_runs()
+        .projected_runs(|runs| Json(json!({"runs": runs})).into_response())
         .await
         .map_err(application_error)
 }
