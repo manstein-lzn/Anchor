@@ -1,10 +1,11 @@
 use super::run_view::RunView as LifecycleView;
 use super::{RunView, validate_control_identity};
-use crate::application::{ApplicationError, RunApplication};
+use crate::application::{ApplicationError, RunApplication, storage};
 use crate::run_metadata::RunMetadata;
 use anchor_kernel::{Outcome, Phase, Waiter};
 use serde::Serialize;
 use serde_json::{Value, json};
+
 pub(crate) fn projected_run_is_unfinished(run: &Value) -> bool {
     run.get("projection")
         .and_then(|p| p.get("phase"))
@@ -87,6 +88,19 @@ impl RunApplication {
         observed: &RunView<'_>,
         metadata: Option<&RunMetadata>,
     ) -> Result<RunProjection, ApplicationError> {
+        let superseded = self
+            .superseded_conversation_ancestor(&observed.record.run_id, None)
+            .ok()
+            .map(|ancestor| ancestor.is_some());
+        self.project_with_supersession(observed, metadata, superseded)
+    }
+
+    fn project_with_supersession(
+        &self,
+        observed: &RunView<'_>,
+        metadata: Option<&RunMetadata>,
+        superseded: Option<bool>,
+    ) -> Result<RunProjection, ApplicationError> {
         let record = observed.record.as_ref();
         let view = &observed.lifecycle;
         let mut projection = RunProjection::from_view(view);
@@ -106,13 +120,12 @@ impl RunApplication {
         projection.actions.pause &= !coordinated;
         // A lineage that cannot be read refuses resume, as before, without
         // claiming a takeover it did not see.
-        let superseded = self.superseded_conversation_ancestor(&record.run_id);
-        projection.superseded = matches!(superseded, Ok(Some(_)));
+        projection.superseded = superseded == Some(true);
         projection.actions.resume = projection.actions.resume
             && !coordinated
             && identity.is_some_and(|m| self.ensure_current_assistant(m).is_ok())
             && self.abandon_intent(&record.run_id)?.is_none()
-            && matches!(superseded, Ok(None));
+            && superseded == Some(false);
         if projection.superseded {
             // A taken-over Run only keeps the control that ends a live worker.
             projection.actions.pause = false;
@@ -139,15 +152,56 @@ impl RunApplication {
             })
             .collect()
     }
-    pub(crate) async fn projected_runs(&self) -> Result<Vec<Value>, ApplicationError> {
-        let mut runs = Vec::new();
-        for id in self.run_ids()? {
-            let Some(view) = self.read_run(&id)? else {
-                continue;
+
+    async fn project_list<T: Send + 'static>(
+        &self,
+        row: fn(&str, &RunView<'_>, Option<&RunMetadata>, RunProjection) -> Value,
+        finish: impl FnOnce(Vec<Value>) -> T + Send + 'static,
+    ) -> Result<T, ApplicationError> {
+        self.blocking_list(move |app, cancel| {
+            let ids = app.run_ids()?;
+            // A broken metadata-only reservation makes lineage unknown, not the
+            // entire list unavailable. A broken Run's own metadata still fails.
+            let mut index = if ids.is_empty() {
+                None
+            } else {
+                app.list_lineage(cancel).ok()
             };
-            let metadata = self.metadata(&id)?;
+            let mut rows = Vec::with_capacity(ids.len());
+            for id in ids {
+                if cancel.is_cancelled() {
+                    return Err(storage("Run list cancelled"));
+                }
+                let Some(view) = app.read_run(&id)? else {
+                    continue;
+                };
+                let metadata = app.metadata(&id)?;
+                let superseded = index
+                    .as_mut()
+                    // Match detail even if the storage key and restored record differ.
+                    .and_then(|index| {
+                        app.superseded_conversation_ancestor(&view.record.run_id, Some(index))
+                            .ok()
+                    })
+                    .map(|ancestor| ancestor.is_some());
+                let projection =
+                    app.project_with_supersession(&view, metadata.as_ref(), superseded)?;
+                rows.push(row(&id, &view, metadata.as_ref(), projection));
+            }
+            if cancel.is_cancelled() {
+                return Err(storage("Run list cancelled"));
+            }
+            Ok(finish(rows))
+        })
+        .await
+    }
+
+    pub(crate) async fn projected_runs<T: Send + 'static>(
+        &self,
+        finish: impl FnOnce(Vec<Value>) -> T + Send + 'static,
+    ) -> Result<T, ApplicationError> {
+        self.project_list(|id, view, metadata, projection| {
             let (graph, created, mut trigger) = metadata
-                .as_ref()
                 .map(|metadata| (
                     metadata.graph.clone(),
                     metadata.created.clone(),
@@ -159,7 +213,6 @@ impl RunApplication {
                     json!({"source":"unknown"}),
                 ));
             if let Some(source) = metadata
-                .as_ref()
                 .and_then(|metadata| metadata.graph_call.as_ref())
             {
                 trigger["graph"] = json!(source.parent_graph);
@@ -170,7 +223,6 @@ impl RunApplication {
                 trigger["root_run"] = json!(source.root_run);
             }
             if let Some(source) = metadata
-                .as_ref()
                 .and_then(|metadata| metadata.conversation.as_ref())
             {
                 trigger["session"] = json!(source.session);
@@ -179,23 +231,16 @@ impl RunApplication {
             }
             let progress = view.progress();
             let executed = progress.executed_nodes();
-            let projection = self.project_observed_run(&view, metadata.as_ref())?;
-            runs.push(json!({"session_call":metadata.as_ref().and_then(|m| m.session_call.as_ref()),"run":id,"graph":graph,"running":projection.active,"projection":projection,"started":created,"updated":projection.updated,"executed":executed,"objective":progress.snapshot.objective,"trigger":trigger}));
-        }
-        Ok(runs)
+            json!({"session_call":metadata.and_then(|m| m.session_call.as_ref()),"run":id,"graph":graph,"running":projection.active,"projection":projection,"started":created,"updated":projection.updated,"executed":executed,"objective":progress.snapshot.objective,"trigger":trigger})
+        }, finish).await
     }
 
     pub(crate) async fn pilot_run_list(&self) -> Result<Value, ApplicationError> {
-        let mut runs = Vec::new();
-        for id in self.run_ids()? {
-            let Some(view) = self.read_run(&id)? else {
-                continue;
-            };
-            let metadata = self.metadata(&id)?;
-            let projection = self.project_observed_run(&view, metadata.as_ref())?;
-            runs.push(json!({"run":id,"projection":projection}));
-        }
-        Ok(json!({"runs":runs}))
+        self.project_list(
+            |id, _, _, projection| json!({"run":id,"projection":projection}),
+            |runs| json!({"runs":runs}),
+        )
+        .await
     }
 
     pub(crate) async fn pilot_run_status(&self, run: &str) -> Result<Value, ApplicationError> {

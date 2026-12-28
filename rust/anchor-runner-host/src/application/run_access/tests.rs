@@ -46,6 +46,44 @@ fn projected_schedule_rule_recognizes_only_public_phases() {
 }
 
 #[tokio::test]
+async fn cancelling_a_list_drops_waiters_but_does_not_release_a_running_job() {
+    use std::time::Duration;
+    let root = tempfile::tempdir().unwrap();
+    let app = RunApplication::new(root.path().into(), root.path().join("catalog"));
+    let _other_slot = app.list_slots.try_acquire().unwrap();
+    let (entered, started) = tokio::sync::oneshot::channel();
+    let (release, gate) = std::sync::mpsc::channel();
+    let timeout = Duration::from_secs(5);
+    let clone = app.clone();
+    let mut running = Box::pin(clone.projected_runs(move |_| {
+        entered.send(std::thread::current().id()).unwrap();
+        gate.recv_timeout(timeout).unwrap();
+    }));
+    assert!(futures_util::poll!(&mut running).is_pending());
+    assert_ne!(started.await.unwrap(), std::thread::current().id());
+    drop(running);
+    assert_eq!(app.list_slots.available_permits(), 0);
+
+    let mut graphs = Box::pin(app.list_graphs());
+    assert!(futures_util::poll!(&mut graphs).is_pending());
+    drop(graphs);
+    let (ran, mut observed) = tokio::sync::oneshot::channel();
+    let mut waiting = Box::pin(app.projected_runs(move |_| ran.send(())));
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    drop(waiting);
+    assert_eq!(
+        observed.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+    );
+    release.send(()).unwrap();
+    tokio::time::timeout(timeout, app.pilot_run_list())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(app.list_slots.available_permits(), 1);
+}
+
+#[tokio::test]
 async fn intent_controls_preserve_missing_and_unknown_operation_errors() {
     let root = tempfile::tempdir().unwrap();
     let application = RunApplication::new(root.path().into(), root.path().join("catalog"));

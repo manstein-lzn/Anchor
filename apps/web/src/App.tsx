@@ -225,11 +225,10 @@ export function App() {
       <PageActivity active={view === 'pilot'}><ChunkBoundary><Suspense fallback={openingPage}><Pilot session={chat} onSession={setChat} initialDraft={assistance} onDraftConsumed={() => setAssistance('')} onSettings={() => setView('settings')} /></Suspense></ChunkBoundary></PageActivity>
       <ChunkBoundary><Suspense fallback={openingPage}>{view === 'plugins' ? <PluginManagement /> : view === 'settings' ? <SettingsPage /> : view === 'runs' ? (
         <Workspace running inspector={false}>
-          {timelineProblem ? <main className="main"><p className="timeline-error" role="alert">
-            运行时间线无法加载：{timelineProblem} <button onClick={() => void refresh()}>重新连接</button>
-          </p></main> : <Timeline data={timeline} graphs={graphs.map(item => item.graph)} graphColors={graphColors}
+          <Timeline data={timeline} windowDay={browser.timelineDay} problem={timelineProblem || (!timeline ? problem : '')}
+            graphs={graphs.map(item => item.graph)} graphColors={graphColors}
             page={timelinePage} onPage={setTimelinePage} onOpenRun={(id, graph) => void navigateRun(id, graph)}
-            onRefresh={() => void refresh()} onSelect={openRun} onSessions={() => setSessions(true)} />}
+            onRefresh={refresh} onSelect={openRun} onSessions={() => setSessions(true)} />
         </Workspace>
       ) : view === 'runDetail' ? <RunDetailPage name={name} graphs={graphs} dirty={dirty} busy={busy}
         notice={notice} run={run} node={node} targetPath={targetPath} detail={detail}

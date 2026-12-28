@@ -310,6 +310,94 @@ async fn conversation_lineage_deletes_any_link_once_nothing_newer_reads_it() {
 }
 
 #[tokio::test]
+async fn list_rechecks_admission_and_follows_only_wait_ancestors() {
+    let (_root, state) = fixture();
+    let app = router(state.clone());
+    // A self-reference is not a takeover. The real successor starts as a
+    // metadata-only reservation, then becomes an admitted Run between reads.
+    seed_turn(&state, "fixture", "first", "alice", "work", Some("first"));
+    for (id, parent, mode) in [
+        ("child", "first", "wait"),
+        ("grandchild", "child", "wait"),
+        ("detached", "first", "detach"),
+        ("independent", "detached", "wait"),
+    ] {
+        seed_call_fixture(&state, "fixture", id, parent, "first", mode);
+    }
+    let mut pending = state.application.metadata("first").unwrap().unwrap();
+    pending.run_id = "next".into();
+    std::fs::write(state.data_root.join("run-metadata/next.json"), b"invalid").unwrap();
+    let (status, unknown) = call(app.clone(), "GET", "/runs", None).await;
+    assert_eq!(status, StatusCode::OK);
+    for row in unknown["runs"].as_array().unwrap() {
+        assert_eq!(row["projection"]["actions"]["resume"], false);
+        assert!(row["projection"].get("superseded").is_none());
+    }
+    metadata::save(&state.data_root, &pending).unwrap();
+    for admitted in [false, true] {
+        if admitted {
+            seed_turn(&state, "fixture", "next", "alice", "work", Some("first"));
+        }
+        let (status, listed) = call(app.clone(), "GET", "/runs", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let runs = listed["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), 5 + usize::from(admitted));
+        for row in runs {
+            let id = row["run"].as_str().unwrap();
+            let taken = admitted && matches!(id, "first" | "child" | "grandchild");
+            let projection = &row["projection"];
+            assert_eq!(
+                projection.get("superseded"),
+                taken.then_some(&Value::Bool(true)),
+                "{id}"
+            );
+            assert_eq!(projection["actions"]["resume"], !taken, "{id}");
+            let live = state.application.pilot_run_status(id).await.unwrap();
+            assert_eq!(projection, &live["projection"], "{id}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn lists_use_the_observed_run_identity_for_takeover_just_like_detail() {
+    let (_root, state) = fixture();
+    seed_turn(&state, "fixture", "first", "alice", "work", None);
+    seed_turn(&state, "fixture", "second", "alice", "work", Some("first"));
+    seed_turn(&state, "fixture", "third", "bob", "work", None);
+    // Same graph, intact metadata, but a restored resource under the wrong key.
+    std::fs::copy(
+        kernel_record_path(&state, "first"),
+        kernel_record_path(&state, "third"),
+    )
+    .unwrap();
+    let app = router(state.clone());
+    let (status, detail) = call(app.clone(), "GET", "/runs/third", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let expected = &detail["projection"];
+    assert_eq!(expected["superseded"], true);
+    assert_eq!(expected["actions"]["resume"], false);
+    assert_eq!(expected["actions"]["abandon"], false);
+    let live = state.application.pilot_run_status("third").await.unwrap();
+    assert_eq!(&live["projection"], expected);
+    for path in ["/runs", "/timeline?days=30", "pilot_run_list"] {
+        let listed = if path == "pilot_run_list" {
+            state.application.pilot_run_list().await.unwrap()
+        } else {
+            let (status, body) = call(app.clone(), "GET", path, None).await;
+            assert_eq!(status, StatusCode::OK);
+            body
+        };
+        let row = listed["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["run"] == "third")
+            .unwrap();
+        assert_eq!(&row["projection"], expected, "{path}");
+    }
+}
+
+#[tokio::test]
 async fn superseded_wait_ancestry_stops_at_a_detach_boundary() {
     let (root, state) = fixture();
     let _env = PROCESS_ENV.lock().await;

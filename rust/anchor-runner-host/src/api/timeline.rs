@@ -3,10 +3,11 @@ use anchor_platform_session::{SessionStore, TurnWindow};
 use chrono::{Duration, Local, NaiveDate, NaiveDateTime, Timelike};
 
 /// Combine durable Rust Runs with the host-owned local-time schedule projection.
+#[allow(clippy::result_large_err)]
 pub(super) async fn timeline(
     State(state): State<ApiState>,
     Query(query): Query<HashMap<String, String>>,
-) -> Result<Json<Value>, HttpResponse> {
+) -> Result<HttpResponse, HttpResponse> {
     let days = query
         .get("days")
         .map(|value| value.parse::<u32>())
@@ -25,19 +26,26 @@ pub(super) async fn timeline(
         .unwrap_or_else(|| today + Duration::days(1));
     let from = to - Duration::days(i64::from(days));
     let future_end = today + Duration::days(8);
-    let all_runs = projected_runs(&state).await?;
-    let scheduled = timeline_projection(&state, now, from, to, future_end, &all_runs)?;
-    let mut runs = timeline_runs(&state, all_runs, from, to)?;
-    runs.sort_by(|left, right| right["started"].as_str().cmp(&left["started"].as_str()));
-    let schedules = timeline_schedules(&state)?;
-    Ok(Json(json!({
-        "from": format_local(from),
-        "to": format_local(to),
-        "runs": runs,
-        "scheduled": scheduled,
-        "schedules": schedules,
-        "capabilities": {"scheduling": true}
-    })))
+    state
+        .application
+        .clone()
+        .projected_runs(move |all_runs| {
+            let (scheduled, schedules) =
+                timeline_projection(&state, now, from, to, future_end, &all_runs)?;
+            let mut runs = timeline_runs(&state, all_runs, from, to)?;
+            runs.sort_by(|left, right| right["started"].as_str().cmp(&left["started"].as_str()));
+            Ok(Json(json!({
+                "from": format_local(from),
+                "to": format_local(to),
+                "runs": runs,
+                "scheduled": scheduled,
+                "schedules": schedules,
+                "capabilities": {"scheduling": true}
+            }))
+            .into_response())
+        })
+        .await
+        .map_err(application_error)?
 }
 
 /// The Runs one history page shows, each with the work it actually did.

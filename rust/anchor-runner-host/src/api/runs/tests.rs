@@ -96,7 +96,11 @@ async fn list_and_detail_share_status_control_and_attention_projection() {
         )
         .unwrap();
         let detail = detail_json(state.clone(), id).await["projection"].clone();
-        let runs = projected_runs(&state).await.unwrap();
+        let runs = state
+            .application
+            .projected_runs(std::convert::identity)
+            .await
+            .unwrap();
         let listed = runs.iter().find(|run| run["run"] == id).unwrap();
         assert_eq!(detail, listed["projection"]);
         assert_eq!(detail["phase"], phase);
@@ -132,7 +136,11 @@ async fn incomplete_run_identity_does_not_offer_inactive_controls() {
             .join(format!("{}.json", record.run_id)),
     )
     .unwrap();
-    let runs = projected_runs(&state).await.unwrap();
+    let runs = state
+        .application
+        .projected_runs(std::convert::identity)
+        .await
+        .unwrap();
     assert_eq!(
         runs[0]["projection"]["actions"],
         json!({"pause":false,"stop":false,"resume":false,"abandon":false})

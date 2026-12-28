@@ -4,6 +4,7 @@ use crate::{
     AssistantInput, TaskResult, TaskResultAdmission, TaskResultResolution, TurnStatus, associations,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 const QUEUED: &str = "task.result.queued";
 const CLAIMED: &str = "task.result.claimed";
@@ -253,6 +254,49 @@ impl SessionStore {
         store::read_session(&connection, owner, session)?;
         ensure_channel_session(&connection, owner, session)?;
         Self::pending_results(&connection, session)
+    }
+
+    /// Advisory catalog projection: a receipt must exist and no longer be
+    /// pending. Stream the history in one read transaction, retaining ids only.
+    pub fn settled_task_result_ids(
+        &self,
+        owner: &str,
+        session: &str,
+    ) -> Result<BTreeSet<String>, SessionError> {
+        store::validate_lookup(owner, session)?;
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction()?;
+        store::read_session(&transaction, owner, session)?;
+        ensure_channel_session(&transaction, owner, session)?;
+        let mut receipts = BTreeMap::new();
+        {
+            let mut statement = transaction.prepare(
+                "SELECT json_extract(data, '$.id'), data FROM session_events
+                 WHERE session_id = ?1 AND kind = ?2 ORDER BY seq",
+            )?;
+            let mut rows = statement.query(params![session, QUEUED])?;
+            while let Some(row) = rows.next()? {
+                // Match read_result's first receipt per id. A malformed but
+                // already settled receipt cannot vouch for this id, nor should
+                // it invalidate unrelated tasks in the same Session.
+                let Ok(id) = row.get_ref(0)?.as_str() else {
+                    continue;
+                };
+                let raw = row.get_ref(1)?;
+                receipts.entry(id.to_owned()).or_insert_with(|| {
+                    raw.as_str()
+                        .is_ok_and(|data| serde_json::from_str::<TaskResult>(data).is_ok())
+                });
+            }
+        }
+        for result in Self::pending_results(&transaction, session)? {
+            receipts.remove(&result.id);
+        }
+        transaction.commit()?;
+        Ok(receipts
+            .into_iter()
+            .filter_map(|(id, valid)| valid.then_some(id))
+            .collect())
     }
 
     /// Pending results and running claims still require their mounted artifacts.
@@ -587,17 +631,20 @@ fn unsettled_results(
     session: &str,
     include_running_claims: bool,
 ) -> Result<Vec<TaskResult>, SessionError> {
+    // Build each set once per Session, not once per queued result. Keep the
+    // old EXISTS semantics for NULL ids (including malformed queued events,
+    // which must still reach the decoder), and protect live claims on demand.
     let mut statement = connection.prepare(
         "SELECT queued.data FROM session_events queued
          WHERE queued.session_id = ?1 AND queued.kind = ?2
-           AND (NOT EXISTS(SELECT 1 FROM session_events settled
-             WHERE settled.session_id = queued.session_id AND settled.kind IN (?3, ?4)
-               AND json_extract(settled.data, '$.id') = json_extract(queued.data, '$.id'))
-           OR (?5 AND EXISTS(SELECT 1 FROM session_events claim JOIN turns turn
-             ON turn.session_id = claim.session_id AND turn.id = json_extract(claim.data, '$.turn')
-             WHERE claim.session_id = queued.session_id AND claim.kind = ?6
-               AND json_extract(claim.data, '$.id') = json_extract(queued.data, '$.id')
-               AND turn.status = 'running')))
+           AND (json_extract(queued.data, '$.id') IS NULL
+             OR json_extract(queued.data, '$.id') NOT IN (
+               SELECT json_extract(data, '$.id') FROM session_events
+               WHERE session_id = ?1 AND kind IN (?3, ?4) AND json_extract(data, '$.id') IS NOT NULL)
+             OR (?5 AND json_extract(queued.data, '$.id') IN (
+               SELECT json_extract(claim.data, '$.id') FROM session_events claim JOIN turns turn
+                 ON turn.session_id = claim.session_id AND turn.id = json_extract(claim.data, '$.turn')
+               WHERE claim.session_id = ?1 AND claim.kind = ?6 AND turn.status = 'running')))
          ORDER BY queued.seq",
     )?;
     let raw = statement

@@ -1081,3 +1081,94 @@ fn admission_blocked_status_uses_no_fabricated_run_or_participant_message() {
         vec![notice]
     );
 }
+
+#[test]
+fn catalog_receipts_require_a_queue_entry_and_exclude_pending_results() {
+    let (_root, store, session) = fixture();
+    complete_user(&store, &session, "initial");
+    for id in ["handled", "pending", "cancelled"] {
+        store
+            .record_task_result("owner", &session, &result(id))
+            .unwrap();
+    }
+    // A settlement without an id must not poison NOT IN; a settlement
+    // without a matching receipt must not manufacture an acknowledged task.
+    store
+        .append_event("owner", &session, HANDLED, BTreeMap::new())
+        .unwrap();
+    store
+        .append_event(
+            "owner",
+            &session,
+            HANDLED,
+            BTreeMap::from([("id".into(), json!("unknown"))]),
+        )
+        .unwrap();
+    store
+        .cancel_task_result("owner", &session, "cancelled", "test")
+        .unwrap();
+    store
+        .claim_assistant_input("owner", &session, "run", "task")
+        .unwrap()
+        .unwrap();
+    resolve_task_result_silently(&store, "owner", &session, "run", "task");
+    assert_eq!(
+        store.settled_task_result_ids("owner", &session).unwrap(),
+        BTreeSet::from(["cancelled".into()])
+    );
+    store
+        .finish_task_result("owner", &session, "run", "task")
+        .unwrap();
+    assert_eq!(
+        store.settled_task_result_ids("owner", &session).unwrap(),
+        BTreeSet::from(["handled".into(), "cancelled".into()])
+    );
+    assert_eq!(
+        store.pending_task_results("owner", &session).unwrap(),
+        vec![result("pending")]
+    );
+    assert!(matches!(
+        store.settled_task_result_ids("other", &session),
+        Err(SessionError::Missing)
+    ));
+    store
+        .append_event("owner", &session, QUEUED, BTreeMap::new())
+        .unwrap();
+    assert!(store.pending_task_results("owner", &session).is_err());
+    assert!(store.settled_task_result_ids("owner", &session).is_err());
+}
+
+#[test]
+fn catalog_checks_the_first_receipt_per_id_even_when_one_settled_receipt_is_invalid() {
+    let (_root, store, session) = fixture();
+    complete_user(&store, &session, "initial");
+    for id in ["bad-first", "good-first"] {
+        let bad = BTreeMap::from([("id".into(), json!(id))]);
+        let good = serde_json::from_value(json!(result(id))).unwrap();
+        let rows = if id == "bad-first" {
+            [bad, good]
+        } else {
+            [good, bad]
+        };
+        for row in rows {
+            store.append_event("owner", &session, QUEUED, row).unwrap();
+        }
+        store
+            .append_event(
+                "owner",
+                &session,
+                HANDLED,
+                BTreeMap::from([("id".into(), json!(id))]),
+            )
+            .unwrap();
+    }
+    assert!(store.task_result("owner", &session, "bad-first").is_err());
+    assert_eq!(
+        store.task_result("owner", &session, "good-first").unwrap(),
+        Some(result("good-first"))
+    );
+    assert_eq!(
+        store.settled_task_result_ids("owner", &session).unwrap(),
+        BTreeSet::from(["good-first".into()])
+    );
+}

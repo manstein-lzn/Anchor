@@ -143,6 +143,13 @@ impl RunApplication {
     }
 
     pub(crate) async fn list_graphs(&self) -> Result<Value, GraphManagementError> {
+        self.blocking_list(Self::graph_list).await
+    }
+
+    fn graph_list(
+        &self,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<Value, GraphManagementError> {
         let mut objectives = std::collections::BTreeMap::new();
         let mut names = self
             .configured_graph
@@ -191,10 +198,15 @@ impl RunApplication {
             .schedule_management()
             .and_then(|port| port.graph_references())
             .ok();
-        let completed_tasks = self.completed_task_graphs(&names);
+        let completed_tasks = self
+            .completed_task_graphs(&names, schedules.as_deref(), cancel)
+            .unwrap_or_default();
         let mut graphs = Vec::new();
         for name in names {
-            let active_runs = self.active_runs(Some(&name)).await;
+            if cancel.is_cancelled() {
+                return Err(GraphManagementError::Storage("Graph list cancelled".into()));
+            }
+            let active_runs = self.active_run_ids(Some(&name));
             let mut active_nodes = std::collections::BTreeSet::new();
             for run_id in &active_runs {
                 if let Some(view) = self.read_run(run_id)? {

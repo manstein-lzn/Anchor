@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { api, ApiError } from './api';
 import { loadWorkbenchData } from './useWorkbenchData';
 
 describe('loadWorkbenchData', () => {
@@ -14,22 +15,44 @@ describe('loadWorkbenchData', () => {
     expect(calls).toEqual(['/graphs', '/runs']);
   });
 
-  it('keeps Graph and Run data when the timeline projection is unavailable', async () => {
+  it.each([404, 405, 501])('keeps Graph and Run data on a Host without timeline support (%i)', async status => {
     const calls: string[] = [];
     const api = async <T>(path: string): Promise<T> => {
       calls.push(path);
       if (path === '/graphs') return { graphs: [{ graph: 'rust-rsi', running: null }] } as T;
       if (path === '/runs') return { runs: [{ run: 'run-1', graph: 'rust-rsi', status: 'completed', running: false, started: '', updated: '', executed: [], objective: 'review' }] } as T;
-      throw new Error('GET /timeline → 404');
+      throw new ApiError(`GET /timeline → ${status}`, status);
     };
 
     await expect(loadWorkbenchData(api, '/timeline?days=30')).resolves.toEqual({
       graphs: [{ graph: 'rust-rsi', running: null }],
       runs: [{ run: 'run-1', graph: 'rust-rsi', status: 'completed', running: false, started: '', updated: '', executed: [], objective: 'review' }],
       timeline: null,
-      timelineProblem: 'GET /timeline → 404',
+      timelineProblem: `GET /timeline → ${status}`,
     });
     expect(calls).toEqual(['/graphs', '/timeline?days=30', '/runs']);
+  });
+
+  it.each([new DOMException('aborted', 'AbortError'), new TypeError('network'),
+    new ApiError('busy', 503), new ApiError('forbidden', 403)])('does not rescan Runs on %s', async error => {
+    const calls: string[] = [];
+    const api = async <T>(path: string): Promise<T> => {
+      calls.push(path);
+      if (path === '/graphs') return { graphs: [] } as T;
+      throw error;
+    };
+    await expect(loadWorkbenchData(api, '/timeline')).rejects.toBe(error);
+    expect(calls).toEqual(['/graphs', '/timeline']);
+  });
+
+  afterEach(() => vi.unstubAllGlobals());
+  it('does not retry a 404 whose response body timed out', async () => {
+    const timeout = new DOMException('body timed out', 'TimeoutError');
+    const fetch = vi.fn(async (path: string) => path === '/graphs' ? Response.json({ graphs: [] })
+      : { ok: false, status: 404, json: async () => { throw timeout; } });
+    vi.stubGlobal('fetch', fetch);
+    await expect(loadWorkbenchData(api, '/timeline')).rejects.toBe(timeout);
+    expect(fetch.mock.calls.map(([path]) => path)).toEqual(['/graphs', '/timeline']);
   });
 
   it('publishes the timeline without waiting for Graphs or requesting Runs twice', async () => {

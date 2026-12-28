@@ -1,7 +1,6 @@
 use super::{ApplicationError, RunApplication, graphs, metadata, storage};
 use crate::run_data;
 use anchor_runtime::graph::{GraphSnapshot, RunLease};
-use serde_json::Value;
 use std::{collections::BTreeSet, path::Path, time::Duration};
 
 impl RunApplication {
@@ -25,21 +24,29 @@ impl RunApplication {
         ))
     }
 
+    pub(super) fn snapshot_call_targets<'a>(
+        &'a self,
+        snapshot: &'a GraphSnapshot,
+    ) -> impl Iterator<Item = Result<std::path::PathBuf, ApplicationError>> + 'a {
+        snapshot.nodes.iter().filter_map(move |node| {
+            let graph = snapshot.ops[node.op.as_ref()?]
+                .get("call")?
+                .get("graph")?
+                .as_str()?;
+            Some(
+                crate::run_metadata::graph_identity(&self.graph_bundle_path(graph))
+                    .map_err(Into::into),
+            )
+        })
+    }
+
     fn snapshot_calls_graph(
         &self,
         snapshot: &GraphSnapshot,
         target_path: &Path,
     ) -> Result<bool, ApplicationError> {
-        for node in &snapshot.nodes {
-            let Some(op_name) = &node.op else { continue };
-            let Some(graph) = snapshot.ops[op_name]
-                .get("call")
-                .and_then(|call| call.get("graph"))
-                .and_then(Value::as_str)
-            else {
-                continue;
-            };
-            if crate::run_metadata::graph_identity(&self.graph_bundle_path(graph))? == target_path {
+        for target in self.snapshot_call_targets(snapshot) {
+            if target? == target_path {
                 return Ok(true);
             }
         }
@@ -463,6 +470,7 @@ mod retention_tests {
     use super::*;
     use crate::application::scheduling::ScheduleManagementPort;
     use crate::retention::Policy;
+    use serde_json::Value;
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
